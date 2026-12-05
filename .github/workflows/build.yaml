@@ -349,7 +349,7 @@ jobs:
         run: |
           node scripts/bump-update.mjs "$GITHUB_REF_NAME"
           git diff --quiet -- update.json && exit 0
-          git -c user.name="KirClash Release" -c user.email="release-bot@users.noreply.kirssr.fun" \
+          git -c user.name="KirCloud" -c user.email="96934055+KirCloud@users.noreply.github.com" \
             commit -q -m "feat: offer ${GITHUB_REF_NAME} in update.json" -- update.json
           for attempt in 1 2 3; do
             git push -q origin HEAD:main && exit 0
