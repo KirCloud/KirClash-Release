@@ -55,8 +55,68 @@ env:
   IS_STABLE: ${{ !contains(github.ref, '-') }}
 
 jobs:
+  # Every build checks out this one commit, and the toolchain comes from the
+  # source's own CI, so a Flutter or Go bump in KirClash needs no change here.
+  source:
+    name: Resolve source
+    runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.resolve.outputs.commit }}
+      flutter: ${{ steps.resolve.outputs.FLUTTER_VERSION }}
+      go: ${{ steps.resolve.outputs.GO_VERSION }}
+      rust: ${{ steps.resolve.outputs.RUST_VERSION }}
+      ndk: ${{ steps.resolve.outputs.NDK_VERSION }}
+      ca-bundle: ${{ steps.resolve.outputs.CA_BUNDLE }}
+      ca-bundle-sha256: ${{ steps.resolve.outputs.CA_BUNDLE_SHA256 }}
+
+    steps:
+      - name: Setup SSH
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.PRIVATE_REPO_SSH_KEY }}" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan github.com >> ~/.ssh/known_hosts
+
+      - name: Resolve commit and toolchain
+        id: resolve
+        env:
+          BRANCH: ${{ github.event.inputs.branch || 'main' }}
+        run: |
+          if ! git check-ref-format --branch "$BRANCH" >/dev/null 2>&1; then
+            echo "::error::Invalid source branch: $BRANCH"
+            exit 1
+          fi
+          git clone --depth 1 --branch "$BRANCH" "$PRIVATE_REPO" "$SOURCE_DIR"
+          echo "commit=$(git -C "$SOURCE_DIR" rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+          workflow="$SOURCE_DIR/.github/workflows/build.yaml"
+          for key in FLUTTER_VERSION GO_VERSION RUST_VERSION NDK_VERSION CA_BUNDLE CA_BUNDLE_SHA256; do
+            value="$(sed -n -E "s/^ *$key: '?([^' ]+)'?$/\1/p" "$workflow" | head -n 1)"
+            if [[ -z "$value" ]]; then
+              echo "::error::$workflow does not pin $key"
+              exit 1
+            fi
+            echo "$key=$value" >> "$GITHUB_OUTPUT"
+          done
+
+          # Asset names follow the tag while the app reports pubspec's version,
+          # so a tag without its release commit would offer an endless update.
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            tagged="${GITHUB_REF_NAME#v}"
+            committed="$(sed -n 's/^version: \([^+]*\).*/\1/p' "$SOURCE_DIR/pubspec.yaml")"
+            if [[ "${tagged%%-*}" != "$committed" ]]; then
+              echo "::error::$GITHUB_REF_NAME builds $BRANCH, whose pubspec.yaml is $committed"
+              exit 1
+            fi
+            if [[ "$IS_STABLE" == true ]] && ! jq -e --arg v "$tagged" 'any(.versions[]; .version == $v)' "$SOURCE_DIR/changelog.json" >/dev/null; then
+              echo "::error::changelog.json on $BRANCH has no $tagged; run tool/changelog.dart release"
+              exit 1
+            fi
+          fi
+
   build:
     name: Build ${{ matrix.platform }} ${{ matrix.arch }}
+    needs: source
     runs-on: ${{ matrix.os }}
     env:
       SHOULD_RUN: ${{ github.event_name == 'push' || inputs[matrix.platform] == true }}
@@ -67,7 +127,7 @@ jobs:
           - platform: android
             os: ubuntu-latest
           - platform: windows
-            os: windows-latest
+            os: windows-2022
             arch: amd64
           - platform: windows
             os: windows-11-arm
@@ -88,16 +148,19 @@ jobs:
             arch: arm64
 
     steps:
-      - name: Setup rust
+      - name: Setup rustup (Windows arm64)
         if: env.SHOULD_RUN == 'true' && startsWith(matrix.os, 'windows-11-arm')
         shell: pwsh
         run: |
           Invoke-WebRequest -Uri "https://win.rustup.rs/aarch64" -OutFile rustup-init.exe
-          .\rustup-init.exe -y --default-toolchain stable
+          .\rustup-init.exe -y --default-toolchain ${{ needs.source.outputs.rust }}
           $cargoPath = "$env:USERPROFILE\.cargo\bin"
           Add-Content $env:GITHUB_PATH $cargoPath
 
-      # --- SSH Setup ---
+      - name: Enable git long paths (Windows)
+        if: env.SHOULD_RUN == 'true' && matrix.platform == 'windows'
+        run: git config --global core.longpaths true
+
       - name: Setup SSH
         if: env.SHOULD_RUN == 'true'
         shell: bash
@@ -107,29 +170,21 @@ jobs:
           chmod 600 ~/.ssh/id_ed25519
           ssh-keyscan github.com >> ~/.ssh/known_hosts
 
-      # --- Clone Source ---
       - name: Clone source
         if: env.SHOULD_RUN == 'true'
         shell: bash
         env:
-          BRANCH: ${{ github.event.inputs.branch || 'main' }}
+          COMMIT: ${{ needs.source.outputs.commit }}
         run: |
-          if ! git check-ref-format --branch "$BRANCH" >/dev/null 2>&1; then
-            echo "::error::Invalid source branch: $BRANCH"
-            exit 1
-          fi
-          echo "Cloning branch: $BRANCH"
-          git clone --recursive --branch "$BRANCH" "$PRIVATE_REPO" "$SOURCE_DIR"
+          git clone --no-checkout "$PRIVATE_REPO" "$SOURCE_DIR"
+          git -C "$SOURCE_DIR" checkout -q --detach "$COMMIT"
+          git -C "$SOURCE_DIR" submodule update --init --recursive
 
-      # --- Extract Version ---
-      - name: Extract version
+      - name: Set up Rust
         if: env.SHOULD_RUN == 'true'
         shell: bash
-        run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          echo "VERSION=$VERSION" >> $GITHUB_ENV
+        run: rustup toolchain install ${{ needs.source.outputs.rust }} --profile minimal && rustup default ${{ needs.source.outputs.rust }}
 
-      # --- Android Signing (Only for Android) ---
       - name: Setup Android Signing
         if: env.SHOULD_RUN == 'true' && matrix.platform == 'android'
         run: |
@@ -139,20 +194,37 @@ jobs:
           echo "storePassword=${{ secrets.STORE_PASSWORD }}" >> android/local.properties
           echo "keyPassword=${{ secrets.KEY_PASSWORD }}" >> android/local.properties
 
-      # --- Setup Go ---
       - uses: actions/setup-go@v6
         if: env.SHOULD_RUN == 'true'
         with:
-          go-version: '1.24.0'
+          go-version: ${{ needs.source.outputs.go }}
           cache-dependency-path: source/core/go.sum
 
-      # --- Setup Flutter ---
+      - name: Setup Gradle
+        if: env.SHOULD_RUN == 'true' && matrix.platform == 'android'
+        uses: gradle/actions/setup-gradle@v6
+
       - uses: subosito/flutter-action@v2
         if: env.SHOULD_RUN == 'true'
         with:
           channel: ${{ matrix.flutter-channel || 'stable' }}
-          flutter-version: 3.47.5
+          flutter-version: ${{ needs.source.outputs.flutter }}
           cache: true
+
+      - name: Setup Xcode
+        if: env.SHOULD_RUN == 'true' && matrix.platform == 'macos'
+        run: |
+          sudo xcode-select -s /Applications/Xcode_26.3.app || sudo xcode-select -s /Applications/Xcode_26.2.app
+          xcodebuild -version
+
+      - name: Setup NDK
+        if: env.SHOULD_RUN == 'true' && matrix.platform == 'android'
+        uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: ${{ needs.source.outputs.ndk }}
+          add-to-path: true
+          link-to-sdk: true
 
       - name: Install Android bindgen dependencies
         if: env.SHOULD_RUN == 'true' && matrix.platform == 'android'
@@ -161,7 +233,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libclang-dev
 
-      # --- Build Dependencies & Application ---
       - name: Prepare Application
         if: env.SHOULD_RUN == 'true'
         shell: bash
@@ -176,90 +247,141 @@ jobs:
         run: |
           cd $SOURCE_DIR
           flutter pub get
-          
+
           # Only run rebrand if the script exists (whitelabel branch only)
           if [ -f "tool/rebrand.dart" ]; then
             dart tool/rebrand.dart
           fi
-          
+
           # Download and replace icon if URL provided
           if [ -n "$ICON_URL" ]; then
             echo "Downloading custom icon from: $ICON_URL"
             curl -L -o /tmp/custom_icon.png "$ICON_URL"
-            
+
             # Replace all source icons
             cp /tmp/custom_icon.png assets/images/icon.png
             cp /tmp/custom_icon.png assets/images/macicon/icon-macOS-Default-1024x1024@1x.png 2>/dev/null || true
             cp /tmp/custom_icon.png assets/images/icon/status_1.png 2>/dev/null || true
             cp /tmp/custom_icon.png assets/images/icon/status_2.png 2>/dev/null || true
             cp /tmp/custom_icon.png assets/images/icon/status_3.png 2>/dev/null || true
-            
+
             echo "Running generate_icons.sh..."
             chmod +x generate_icons.sh
             pip3 install --break-system-packages Pillow || pip3 install Pillow
             ./generate_icons.sh
           fi
-          
+
           dart tool/embed_config.dart
 
-      - name: Setup
+      # See .agents/flutter-upgrade.md in KirClash before dropping this.
+      - name: Disable Impeller on Intel macOS
+        if: env.SHOULD_RUN == 'true' && matrix.platform == 'macos' && matrix.arch == 'amd64'
+        working-directory: source
+        run: plutil -replace FLTEnableImpeller -bool NO macos/Runner/Info.plist
+
+      - name: Fetch CA certificates
         if: env.SHOULD_RUN == 'true'
         working-directory: source
-        run: dart setup.dart ${{ matrix.platform }} ${{ env.IS_STABLE == 'true' && '--env stable' || '' }}
-
-      # --- Post-Build (Copy Release Template) ---
-      - name: Copy Release Template (Linux Only)
-        if: env.SHOULD_RUN == 'true' && matrix.platform == 'linux' && matrix.arch == 'amd64'
         shell: bash
+        env:
+          CA_BUNDLE: ${{ needs.source.outputs.ca-bundle }}
+          CA_BUNDLE_SHA256: ${{ needs.source.outputs.ca-bundle-sha256 }}
         run: |
-          cp $SOURCE_DIR/.github/release_template.md $SOURCE_DIR/dist/ || true
+          bundle=core/Clash.Meta/component/ca/ca-certificates.crt
+          curl -fsSL --retry 3 -o "$bundle" "https://curl.se/ca/$CA_BUNDLE"
+          echo "$CA_BUNDLE_SHA256  $bundle" | sha256sum -c -
 
-      # The update dialog reads this asset to list every version a user skipped.
-      - name: Render changelog feed (Linux Only)
-        if: env.SHOULD_RUN == 'true' && matrix.platform == 'linux' && matrix.arch == 'amd64'
+      - name: Package
+        if: env.SHOULD_RUN == 'true'
         working-directory: source
-        shell: bash
-        run: dart run tool/changelog.dart render feed --out dist/changelog.json
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+          FLUTTER_MACOS_ARM64_ONLY: ${{ matrix.platform == 'macos' && matrix.arch == 'arm64' }}
+        run: dart tool/package.dart ${{ matrix.platform }} ${{ env.IS_STABLE == 'true' && '--env stable' || '' }} -v
 
-      # --- Upload Artifacts ---
       - name: Upload Artifacts
         if: env.SHOULD_RUN == 'true'
         uses: actions/upload-artifact@v6
         with:
           name: artifact-${{ matrix.platform }}-${{ matrix.arch || 'universal' }}
-          path: source/dist/*
+          path: source/dist
           overwrite: true
 
+  # Each build writes its own manifest and SHA256SUMS; the app only offers a
+  # release whose SHA256SUMS covers every platform, so they are merged here.
   release:
-    needs: build
+    needs: [source, build]
     runs-on: ubuntu-latest
-    permissions: write-all
+    permissions:
+      contents: write
     if: startsWith(github.ref, 'refs/tags/')
 
     steps:
+      - name: Setup SSH
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.PRIVATE_REPO_SSH_KEY }}" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan github.com >> ~/.ssh/known_hosts
+
+      - name: Clone source
+        env:
+          COMMIT: ${{ needs.source.outputs.commit }}
+        run: |
+          git clone --no-checkout "$PRIVATE_REPO" "$SOURCE_DIR"
+          git -C "$SOURCE_DIR" checkout -q --detach "$COMMIT"
+          git -C "$SOURCE_DIR" submodule update --init --recursive
+
       - uses: actions/download-artifact@v8
         with:
-          path: dist
-          merge-multiple: true
+          path: source/artifacts
+          pattern: artifact-*
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ needs.source.outputs.flutter }}
+          cache: true
+
+      - name: Install dependencies
+        working-directory: source
+        run: |
+          flutter pub get
+          yq -i '.hooks.user_defines.setup.build_assets = false | .hooks.user_defines.rust_api.build_assets = false' pubspec.yaml
+
+      - name: Merge the build manifests
+        working-directory: source
+        run: |
+          dart run tool/package.dart merge artifacts/* --out dist
+          dart run tool/package.dart check dist
+
+      # The update dialog reads this asset to list every version a user skipped.
+      - name: Render changelog feed
+        working-directory: source
+        run: dart run tool/changelog.dart render feed --out dist/changelog.json
 
       - name: Prepare release notes
+        working-directory: source
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          # release_template.md should be in dist/ if included in artifacts
-          if [ -f "dist/release_template.md" ]; then
-            sed "s/VERSION/${VERSION}/g" dist/release_template.md > release_notes.md
+          target=()
+          if [[ "$IS_STABLE" == 'true' ]]; then
+            target=(--tag "$TAG")
           else
-            echo "Release notes template not found, using default."
-            echo "Release $VERSION" > release_notes.md
+            dart run tool/changelog.dart build --unreleased
           fi
+          dart run tool/changelog.dart render release "${target[@]}" --out release.md
+          version=$(jq -r '.artifacts[0].version' dist/manifest.json)
+          sed -e "s|TAG|$TAG|g" -e "s|VERSION|$version|g" .github/release_template.md >> release.md
 
       - name: Publish Release
         uses: softprops/action-gh-release@v2
         with:
           name: ${{ github.ref_name }}
           tag_name: ${{ github.ref_name }}
-          body_path: release_notes.md
-          files: dist/**/*
+          body_path: source/release.md
+          files: source/dist/*
 
   feijipan:
     name: Mirror to Feijipan
