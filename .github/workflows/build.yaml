@@ -331,6 +331,12 @@ jobs:
           git clone --no-checkout "$PRIVATE_REPO" "$SOURCE_DIR"
           git -C "$SOURCE_DIR" checkout -q --detach "$COMMIT"
           git -C "$SOURCE_DIR" submodule update --init --recursive
+          # Preview notes are built from git and start at FlClash's v0.8.96..v0.8.98,
+          # tags KirClash cannot carry: a v* tag pushed there starts its own build.
+          git -C "$SOURCE_DIR" fetch -q --no-tags https://github.com/chen08209/FlClash.git \
+            refs/tags/v0.8.96:refs/tags/v0.8.96 \
+            refs/tags/v0.8.97:refs/tags/v0.8.97 \
+            refs/tags/v0.8.98:refs/tags/v0.8.98
 
       - uses: actions/download-artifact@v8
         with:
