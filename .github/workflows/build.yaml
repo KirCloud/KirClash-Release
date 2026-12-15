@@ -131,6 +131,7 @@ jobs:
           - platform: windows
             os: windows-2022
             arch: amd64
+            flutter-channel: master
           - platform: windows
             os: windows-11-arm
             arch: arm64
@@ -142,8 +143,9 @@ jobs:
             os: ubuntu-24.04-arm
             arch: arm64
             flutter-channel: master
+          # The Intel package cross-compiles: an Intel runner takes about four times as long.
           - platform: macos
-            os: macos-26-intel
+            os: macos-26
             arch: amd64
           - platform: macos
             os: macos-26
@@ -206,6 +208,9 @@ jobs:
         if: env.SHOULD_RUN == 'true' && matrix.platform == 'android'
         uses: gradle/actions/setup-gradle@v6
 
+      # master makes the action clone the SDK at the pinned tag and let it fetch the host's own Dart SDK.
+      # Stable has no archive for Windows or Linux arm64, and the action opens the Windows x64 one with
+      # unzip, which Git for Windows stopped shipping (git-for-windows/git#6585).
       - uses: subosito/flutter-action@v2
         if: env.SHOULD_RUN == 'true'
         with:
@@ -324,8 +329,7 @@ jobs:
         working-directory: source
         env:
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
-          FLUTTER_MACOS_ARM64_ONLY: ${{ matrix.platform == 'macos' && matrix.arch == 'arm64' }}
-        run: dart tool/package.dart ${{ matrix.platform }} ${{ env.IS_STABLE == 'true' && '--env stable' || '' }} -v
+        run: dart tool/package.dart ${{ matrix.platform }} ${{ matrix.platform == 'macos' && format('--arch {0}', matrix.arch) || '' }} ${{ env.IS_STABLE == 'true' && '--env stable' || '' }} -v
 
       - name: Upload Artifacts
         if: env.SHOULD_RUN == 'true'
