@@ -66,6 +66,8 @@ jobs:
       go: ${{ steps.resolve.outputs.GO_VERSION }}
       rust: ${{ steps.resolve.outputs.RUST_VERSION }}
       ndk: ${{ steps.resolve.outputs.NDK_VERSION }}
+      llvm-mingw: ${{ steps.resolve.outputs.LLVM_MINGW_VERSION }}
+      llvm-mingw-sha256: ${{ steps.resolve.outputs.LLVM_MINGW_SHA256 }}
       ca-bundle: ${{ steps.resolve.outputs.CA_BUNDLE }}
       ca-bundle-sha256: ${{ steps.resolve.outputs.CA_BUNDLE_SHA256 }}
 
@@ -90,7 +92,7 @@ jobs:
           echo "commit=$(git -C "$SOURCE_DIR" rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
           workflow="$SOURCE_DIR/.github/workflows/build.yaml"
-          for key in FLUTTER_VERSION GO_VERSION RUST_VERSION NDK_VERSION CA_BUNDLE CA_BUNDLE_SHA256; do
+          for key in FLUTTER_VERSION GO_VERSION RUST_VERSION NDK_VERSION LLVM_MINGW_VERSION LLVM_MINGW_SHA256 CA_BUNDLE CA_BUNDLE_SHA256; do
             value="$(sed -n -E "s/^ *$key: '?([^' ]+)'?$/\1/p" "$workflow" | head -n 1)"
             if [[ -z "$value" ]]; then
               echo "::error::$workflow does not pin $key"
@@ -198,7 +200,7 @@ jobs:
         if: env.SHOULD_RUN == 'true'
         with:
           go-version: ${{ needs.source.outputs.go }}
-          cache-dependency-path: source/core/go.sum
+          cache-dependency-path: source/concord/crates/tsnet/go/go.sum
 
       - name: Setup Gradle
         if: env.SHOULD_RUN == 'true' && matrix.platform == 'android'
@@ -232,6 +234,32 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libclang-dev
+
+      # BoringSSL's x86_64 assembly needs NASM; arm64 assembles with clang-cl.
+      - name: Install NASM
+        if: env.SHOULD_RUN == 'true' && matrix.platform == 'windows' && matrix.arch == 'amd64'
+        shell: bash
+        run: |
+          choco install nasm --no-progress -y > /dev/null
+          printf '%s\n' 'C:\Program Files\NASM' >> "$GITHUB_PATH"
+          printf '%s\n' 'LIBCLANG_PATH=C:\Program Files\LLVM\bin' >> "$GITHUB_ENV"
+
+      # cgo builds the Tailscale library with llvm-mingw's clang. GITHUB_PATH puts each
+      # line ahead of the last: bindgen must keep finding LLVM's, not llvm-mingw's.
+      - name: Setup llvm-mingw
+        if: env.SHOULD_RUN == 'true' && startsWith(matrix.os, 'windows-11-arm')
+        shell: pwsh
+        env:
+          LLVM_MINGW_VERSION: ${{ needs.source.outputs.llvm-mingw }}
+          LLVM_MINGW_SHA256: ${{ needs.source.outputs.llvm-mingw-sha256 }}
+        run: |
+          $name = "llvm-mingw-$env:LLVM_MINGW_VERSION-ucrt-aarch64"
+          $zip = "$env:RUNNER_TEMP\$name.zip"
+          Invoke-WebRequest -Uri "https://github.com/mstorsjo/llvm-mingw/releases/download/$env:LLVM_MINGW_VERSION/$name.zip" -OutFile $zip
+          if ((Get-FileHash -Algorithm SHA256 $zip).Hash -ne $env:LLVM_MINGW_SHA256) { throw "$name.zip does not match LLVM_MINGW_SHA256" }
+          tar -xf $zip -C $env:RUNNER_TEMP
+          Add-Content $env:GITHUB_PATH "$env:RUNNER_TEMP\$name\bin"
+          Add-Content $env:GITHUB_PATH 'C:\Program Files\LLVM\bin'
 
       - name: Prepare Application
         if: env.SHOULD_RUN == 'true'
@@ -287,7 +315,7 @@ jobs:
           CA_BUNDLE: ${{ needs.source.outputs.ca-bundle }}
           CA_BUNDLE_SHA256: ${{ needs.source.outputs.ca-bundle-sha256 }}
         run: |
-          bundle=core/Clash.Meta/component/ca/ca-certificates.crt
+          bundle=concord/assets/ca-certificates.crt
           curl -fsSL --retry 3 -o "$bundle" "https://curl.se/ca/$CA_BUNDLE"
           echo "$CA_BUNDLE_SHA256  $bundle" | sha256sum -c -
 
