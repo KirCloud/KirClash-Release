@@ -145,10 +145,10 @@ jobs:
             flutter-channel: master
           # The Intel package cross-compiles: an Intel runner takes about four times as long.
           - platform: macos
-            os: macos-26
+            os: macos-latest
             arch: amd64
           - platform: macos
-            os: macos-26
+            os: macos-latest
             arch: arm64
 
     steps:
