@@ -1,0 +1,69 @@
+name: Cleanup artifacts and caches
+on:
+  workflow_dispatch:
+permissions:
+  actions: write
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete non-stable artifacts and caches
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PYEOF'
+          import urllib.request, json, re, os
+          repo = os.environ['GITHUB_REPOSITORY']
+          token = os.environ['GH_TOKEN']
+          stable = re.compile(r'^v\d+\.\d+\.\d+$')
+          def req(method, path):
+              r = urllib.request.Request(f'https://api.github.com/repos/{repo}{path}', method=method,
+                  headers={'Authorization': f'Bearer {token}', 'Accept': 'application/vnd.github+json', 'User-Agent': 'cleanup'})
+              try:
+                  with urllib.request.urlopen(r) as resp:
+                      body = resp.read()
+                      return resp.status, json.loads(body) if body else {}
+              except urllib.error.HTTPError as e:
+                  return e.code, {}
+          # artifacts: keep only runs whose head_branch is a stable tag
+          deleted = kept = 0; freed = 0
+          page = 1
+          while True:
+              _, d = req('GET', f'/actions/artifacts?per_page=100&page={page}')
+              arts = d.get('artifacts', [])
+              if not arts: break
+              for a in arts:
+                  branch = (a.get('workflow_run') or {}).get('head_branch') or ''
+                  if stable.match(branch):
+                      kept += 1
+                  else:
+                      code, _ = req('DELETE', f"/actions/artifacts/{a['id']}")
+                      if code in (204, 404):
+                          deleted += 1; freed += a['size_in_bytes']
+                      else:
+                          print('artifact delete failed', a['id'], code)
+              page += 1
+              if page > 20: break
+          print(f'artifacts deleted={deleted} kept_stable={kept} freed_gb={freed/1e9:.2f}')
+          # caches: keep only refs that are stable tags
+          cdeleted = ckept = 0; cfreed = 0
+          page = 1
+          while True:
+              _, d = req('GET', f'/actions/caches?per_page=100&page={page}')
+              caches = d.get('actions_caches', [])
+              if not caches: break
+              for c in caches:
+                  ref = c.get('ref') or ''
+                  tag = ref.replace('refs/tags/', '')
+                  if stable.match(tag):
+                      ckept += 1
+                  else:
+                      code, _ = req('DELETE', f"/actions/caches/{c['id']}")
+                      if code in (204, 404):
+                          cdeleted += 1; cfreed += c['size_in_bytes']
+                      else:
+                          print('cache delete failed', c['id'], code)
+              page += 1
+              if page > 20: break
+          print(f'caches deleted={cdeleted} kept_stable={ckept} freed_gb={cfreed/1e9:.2f}')
+          PYEOF
